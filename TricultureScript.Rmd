@@ -1,0 +1,1138 @@
+
+
+```r
+---
+title: "Seurat Package trial"
+output: html_document
+---
+
+## This general script is from Seurat tutorial
+References here:
+https://satijalab.org/seurat/articles/integration_introduction.html
+https://ucdavis-bioinformatics-training.github.io/2019-single-cell-RNA-sequencing-Workshop-UCD_UCSF/scrnaseq_analysis/scRNA_Workshop-PART1.html
+
+Is made to analyze scRNAseq data and compare two different conditions (integration).
+The normalization before the integration is performed with SCTransform to reduce batch effect (same than Cellranger agg)
+
+
+## install and load the libraries
+```{r setup, include=FALSE}
+
+library(Seurat)
+library(patchwork)
+library(ggplot2)
+library(cowplot)
+library(magrittr)
+library(harmony)
+library(Matrix)
+library(patchwork)
+library(dplyr)
+library(tidyverse)
+set.seed(1234)
+
+```
+
+## Combining two 10x Runs
+
+https://satijalab.org/seurat/archive/v3.0/merge_vignette.html
+
+```{r}
+## Dataset for analysis. Change path and ids
+setwd("")
+
+CTRL.data <- Read10X_h5("CT_filtered_feature_bc_matrix.h5")
+CTRL <- CreateSeuratObject(counts = CTRL.data, project = "CTRL")
+CTRL
+
+C3.data <- Read10X_h5("C3_filtered_feature_bc_matrix.h5")
+C3 <- CreateSeuratObject(counts = C3.data, project = "C3")
+C3
+
+
+```
+
+
+##Tutorial to find doublets
+#https://github.com/kpatel427/YouTubeTutorials/blob/main/singleCell_doublets.R
+
+
+```{r}
+# pre-process standard workflow
+filtered_seurat_doublets <- NormalizeData(object = C3) #Change object
+filtered_seurat_doublets <- FindVariableFeatures(object = filtered_seurat_doublets)
+filtered_seurat_doublets <- ScaleData(object = filtered_seurat_doublets)
+filtered_seurat_doublets <- RunPCA(object = filtered_seurat_doublets)
+ElbowPlot(filtered_seurat_doublets)
+filtered_seurat_doublets <- FindNeighbors(object = filtered_seurat_doublets, dims = 1:20)
+filtered_seurat_doublets <- FindClusters(object = filtered_seurat_doublets)
+filtered_seurat_doublets <- RunUMAP(object = filtered_seurat_doublets, dims = 1:20)
+
+
+library(DoubletFinder)
+
+## pK Identification (no ground-truth) ---------------------------------------------------------------------------------------
+sweep.res.list_org <- paramSweep_v3(filtered_seurat_doublets, PCs = 1:20, sct = FALSE)
+sweep.stats_org <- summarizeSweep(sweep.res.list_org, GT = FALSE)
+bcmvn_org <- find.pK(sweep.stats_org)
+
+ggplot(bcmvn_org, aes(pK, BCmetric, group = 1)) +
+  geom_point() +
+  geom_line()
+
+pK <- bcmvn_org %>% # select the pK that corresponds to max bcmvn to optimize doublet detection
+  filter(BCmetric == max(BCmetric)) %>%
+  select(pK)
+pK <- as.numeric(as.character(pK[]))
+
+
+## Homotypic Doublet Proportion Estimate -------------------------------------------------------------------------------------
+annotations <- filtered_seurat_doublets@meta.data$seurat_clusters
+homotypic.prop <- modelHomotypic(annotations)           ## ex: annotations <- seu_kidney@meta.data$ClusteringResults
+nExp_poi <- round(0.031*nrow(filtered_seurat_doublets@meta.data))  ## Assuming 3,1% doublet formation rate from 10x (7K loaded, 4K recovered)
+nExp_poi.adj <- round(nExp_poi*(1-homotypic.prop))
+
+
+# run doubletFinder
+filtered_seurat_doublets <- doubletFinder_v3(filtered_seurat_doublets,
+                                     PCs = 1:20,
+                                     pN = 0.25,
+                                     pK = pK,
+                                     nExp = nExp_poi.adj,
+                                     reuse.pANN = FALSE, sct = FALSE)
+
+filtered_seurat_doublets@meta.data
+
+
+```
+```{r}
+# visualize doublets
+DimPlot(filtered_seurat_doublets, reduction = 'umap', group.by = "DF.classifications_0.25_0.28_117")
+
+# number of singlets and doublets
+table(filtered_seurat_doublets@meta.data$DF.classifications_0.25_0.28_117)
+
+
+# Filter out doublets
+C3 <- filtered_seurat_doublets[, filtered_seurat_doublets@meta.data$DF.classifications_0.25_0.28_117 == "Singlet"]
+dim(filtered_seurat_doublets)
+
+# Output a logical vector for every gene on whether the more than zero counts per cell
+# Extract counts
+counts <- GetAssayData(object = C3, slot = "counts")
+
+# Output a logical vector for every gene on whether the more than zero counts per cell
+nonzero <- counts > 0
+
+# Sums all TRUE values and returns TRUE if more than 10 TRUE values per gene
+keep_genes <- Matrix::rowSums(nonzero) >= 10
+
+# Only keeping those genes expressed in more than 10 cells
+filtered_counts <- counts[keep_genes, ]
+
+# Reassign to filtered Seurat object
+C3 <- CreateSeuratObject(filtered_counts, meta.data = C3@meta.data)
+```
+
+```{r}
+
+## Merge more than two objects
+
+TRI.combined <- Reduce(function(x,y) merge (x,y, all=T), list (CTRL, C1, C2, C3))
+
+TRI.combined
+
+```
+
+##QC in samples
+This part from here:
+https://hbctraining.github.io/scRNA-seq/lessons/04_SC_quality_control.html
+
+```{r}
+
+# Add number of genes per UMI for each cell to metadata
+TRI.combined$log10GenesPerUMI <- log10(TRI.combined$nFeature_RNA) / log10(TRI.combined$nCount_RNA)
+
+# Compute percent mito ratio
+TRI.combined$mitoRatio <- PercentageFeatureSet(object = TRI.combined, pattern = "^MT-")
+TRI.combined$mitoRatio <- TRI.combined@meta.data$mitoRatio / 100
+
+
+```
+
+## Fix sample names
+The original samples names (the names above in ids) can be found in the metadata slot, column orig.ident. Here we build a new metadata variable ‘Treatment’ which can be used to specify treatment groups.
+
+```{r}
+## to find
+samplename = TRI.combined@meta.data$orig.ident
+table(samplename)
+
+## to change (change for the new ones)
+Treatment = rep("CTRL",length(samplename))
+Treatment[samplename %in% c("C3")] = "CDDO_C3"
+
+
+
+names(Treatment) = rownames(TRI.combined@meta.data)
+
+experiment.aggregate <- AddMetaData(
+  object = TRI.combined,
+  metadata = Treatment,
+  col.name = "Treatment")
+
+table(experiment.aggregate@meta.data$Treatment)
+
+experiment.aggregate
+## original dataset in Seurat class, with no filtering
+
+```
+
+
+```{r}
+# Vln plots for
+VlnPlot(experiment.aggregate, features = "nFeature_RNA", group.by = "Treatment")
+VlnPlot(experiment.aggregate, features = "nCount_RNA", group.by = "Treatment")
+VlnPlot(experiment.aggregate, features = "mitoRatio", group.by = "Treatment")
+FeatureScatter(experiment.aggregate, feature1 = "nCount_RNA",  feature2 = "nFeature_RNA", group.by = "Treatment") + geom_smooth(method = 'lm')
+```
+
+## Before normalization QC and filtering are necessary
+We will assess various metrics and then decide on which cells are low quality and should be removed from the analysis:
+
+##Cell-level filtering
+Now that we have visualized the various metrics, we can decide on the thresholds to apply which will result in the removal of low quality cells. Often the recommendations mentioned earlier are a rough guideline, and the specific experiment needs to inform the exact thresholds chosen. We will use the following thresholds:
+
+nUMI > 500
+nGene > 250
+log10GenesPerUMI > 0.8
+mitoRatio < 0.2
+
+##Gene-level filtering
+Within our data we will have many genes with zero counts. These genes can dramatically reduce the average expression for a cell and so we will remove them from our data. First we will remove genes that have zero expression in all cells. Additionally, we will perform some filtering by prevalence. If a gene is only expressed in a handful of cells, it is not particularly meaningful as it still brings down the averages for all other cells it is not expressed in. For our data we choose to keep only genes which are expressed in 10 or more cells. <- Here I kept 3
+
+```{r}
+# Filter out low quality reads using selected thresholds - these will change with experiment
+filtered_seurat <- subset(x = experiment.aggregate,
+                         subset= (nCount_RNA >= 500) &
+                           (nFeature_RNA >= 250) &
+                           (log10GenesPerUMI > 0.80) &
+                           (mitoRatio < 0.20))
+
+# Output a logical vector for every gene on whether the more than zero counts per cell
+# Extract counts
+counts <- GetAssayData(object = filtered_seurat, slot = "counts")
+
+# Output a logical vector for every gene on whether the more than zero counts per cell
+nonzero <- counts > 0
+
+# Sums all TRUE values and returns TRUE if more than 10 TRUE values per gene
+keep_genes <- Matrix::rowSums(nonzero) >= 10
+
+# Only keeping those genes expressed in more than 10 cells
+filtered_counts <- counts[keep_genes, ]
+
+# Reassign to filtered Seurat object
+filtered_seurat <- CreateSeuratObject(filtered_counts, meta.data = filtered_seurat@meta.data)
+```
+
+
+
+
+## Recheck everything with the new parameters
+
+```{r}
+ # Save filtered subset to new metadata
+ metadata_clean <- filtered_seurat@meta.data
+
+##Cell counts
+ggplot(metadata_clean, aes(x=Treatment, fill=Treatment)) +
+  	geom_bar() +
+  	theme_classic() +
+  	theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1)) +
+  	theme(plot.title = element_text(hjust=0.5, face="bold")) +
+  	ggtitle("NCells")
+
+#UMIs/transcripts per cell
+ggplot(metadata_clean, aes(color=Treatment, x=nCount_RNA, fill= Treatment
+                    )) +
+  	geom_density(alpha = 0.2) +
+  	scale_x_log10() +
+  	theme_classic() +
+  	ylab("Cell density") +
+  	geom_vline(xintercept = 500)
+
+#Visualize the distribution of genes detected per cell via histogram
+ggplot(metadata_clean, aes(color=Treatment, x=nFeature_RNA, fill= Treatment)) +
+  	geom_density(alpha = 0.2) +
+  	theme_classic() +
+  	scale_x_log10() +
+  	geom_vline(xintercept = 300)
+
+# Visualize the distribution of genes detected per cell via boxplot
+ggplot(metadata_clean, aes(x=Treatment, y=log10(nFeature_RNA), fill=Treatment)) +
+  	geom_boxplot() +
+  	theme_classic() +
+  	theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1)) +
+  	theme(plot.title = element_text(hjust=0.5, face="bold")) +
+  	ggtitle("NCells vs NGenes")
+
+# Mitochondrial genes
+ggplot(metadata_clean, aes(x=nCount_RNA, y=nFeature_RNA, color=mitoRatio)) +
+  	geom_point() +
+	scale_colour_gradient(low = "gray90", high = "black") +
+  	stat_smooth(method=lm) +
+  	scale_x_log10() +
+  	scale_y_log10() +
+  	theme_classic() +
+  	geom_vline(xintercept = 500) +
+  	geom_hline(yintercept = 250) +
+  	facet_wrap(~Treatment)
+
+# Visualize the distribution of mitochondrial gene expression detected per cell
+ggplot(metadata_clean, aes(color=Treatment, x=mitoRatio, fill=Treatment)) +
+  	geom_density(alpha = 0.2) +
+  	scale_x_log10() +
+  	theme_classic() +
+  	geom_vline(xintercept = 0.2)
+
+# Visualize the overall complexity of the gene expression by visualizing the genes detected per UMI
+ggplot(metadata_clean, aes(x=log10GenesPerUMI, color = Treatment, fill= Treatment)) +
+  	geom_density(alpha = 0.2) +
+  	theme_classic() +
+  	geom_vline(xintercept = 0.8)
+```
+```{r}
+# Vln plots for
+VlnPlot(filtered_seurat, features = "nFeature_RNA", split.by = "Treatment")
+VlnPlot(filtered_seurat, features = "nCount_RNA", split.by = "Treatment")
+VlnPlot(filtered_seurat, features = "mitoRatio", split.by = "Treatment")
+FeatureScatter(filtered_seurat, feature1 = "nCount_RNA",  feature2 = "nFeature_RNA") + geom_smooth(method = 'lm')
+```
+
+
+
+```{r}
+##Cell cycle scoring
+# Normalize the counts
+seurat_phase <- NormalizeData(filtered_seurat)
+
+# Load cell cycle markers
+load("/cycle.rda")
+
+# Score cells for cell cycle
+seurat_phase <- CellCycleScoring(seurat_phase,
+                                 g2m.features = g2m_genes,
+                                 s.features = s_genes)
+
+
+# Identify the most variable genes
+seurat_phase <- FindVariableFeatures(seurat_phase,
+                     selection.method = "vst",
+                     nfeatures = 2000,
+                     verbose = FALSE)
+
+# Scale the counts
+seurat_phase <- ScaleData(seurat_phase)
+
+# Perform PCA
+seurat_phase <- RunPCA(seurat_phase)
+
+# Plot the PCA colored by cell cycle phase
+DimPlot(seurat_phase,
+        reduction = "pca",
+        group.by= "Phase",
+        split.by = "Phase")
+
+```
+
+```{r}
+# Harmony alternatve
+
+# Split seurat object by condition to perform cell cycle scoring and SCT on all samples
+split_seurat <- SplitObject(filtered_seurat, split.by = "orig.ident")
+
+
+for (i in 1:length(split_seurat)) {
+  split_seurat[[i]] <- NormalizeData(split_seurat[[i]], verbose = TRUE) #Here: https://satijalab.org/seurat/articles/sctransform_vignette.html
+    split_seurat[[i]] <- CellCycleScoring(split_seurat[[i]], g2m.features=g2m_genes, s.features=s_genes)
+    split_seurat[[i]] <- SCTransform(split_seurat[[i]], method = "glmGamPoi", vars.to.regress = c("S.Score", "G2M.Score", "mitoRatio"), variable.features.n = 3000)
+}
+
+# Merge datasets
+
+organoids.combined.sct <- Reduce(function(x,y) merge(x,y, all=T), list (split_seurat$CTRL, split_seurat$C3))
+
+integ_features <- SelectIntegrationFeatures(object.list = split_seurat, nfeatures = 3000)
+VariableFeatures(organoids.combined.sct[["SCT"]]) <- integ_features
+
+
+# Run Harmony
+
+organoids.combined.sct <- RunPCA(organoids.combined.sct, verbose = FALSE)
+
+organoids.combined.sct <- RunHarmony(organoids.combined.sct, assay.use="SCT", group.by.vars = "orig.ident")
+
+organoids.combined.sct <- RunUMAP(organoids.combined.sct, reduction = "harmony", dims = 1:40)
+
+organoids.combined.sct <- FindNeighbors(organoids.combined.sct, reduction = "harmony", dims = 1:40)
+
+organoids.combined.sct <- FindClusters(organoids.combined.sct, resolution = c(0.6))
+
+
+# Visualization
+all.genes <- rownames(organoids.combined.sct)
+organoids.combined.sct <- ScaleData(organoids.combined.sct, features = all.genes)
+
+DimPlot(organoids.combined.sct, reduction = "umap", group.by = "orig.ident", cols = c( "CTRL"= "#00B9E3", "C3"="#FD6467"))
+DimPlot(organoids.combined.sct, reduction = "umap", group.by = "seurat_clusters", label = TRUE,
+    repel = TRUE, cols = c( "0"= "#00AF66FF", "1"= "#42B540FF", "2"= "#00A087FF", "3"= "#42B540", "4"= "#add8e6", "5"= "#3C5488", "6"= "#00B9E3", "7"= "#0080ff", "8"= "#990099", "9"= "#FD6467", "10"= "#DC0000FF", "11"= "#35978F"))
+
+
+##To visualize the two conditions side-by-side, we can use the split.by argument to show each condition colored by cluster.
+
+DimPlot(organoids.combined.sct, reduction = "umap", group.by = "seurat_clusters", split.by = "orig.ident" )
+
+# Create .RData object to load at any time
+save(organoids.combined.sct, file="Harmony_object_CTRLC3.RData")
+
+
+```
+
+
+```{r}
+library("Nebulosa")
+library("BiocFileCache")
+
+
+plot_density(organoids.combined.sct, c("AIF1"))
+
+plot_density(organoids.combined.sct, c("PTPRC"))
+
+plot_density(organoids.combined.sct, c("P2RY12"))
+
+# Add other markers
+
+
+```
+
+##Some QC
+
+```{r}
+# Extract identity and sample information from seurat object to determine the number of cells per cluster per sample
+n_cells <- FetchData(organoids.combined.sct,
+                     vars = c("seurat_clusters", "orig.ident")) %>%
+        dplyr::count(seurat_clusters, orig.ident) %>%
+        tidyr::spread(seurat_clusters, n)
+
+# View table
+#View(n_cells)
+
+write.csv(n_cells, "/n_cells.csv")
+
+```
+
+```{r}
+# Explore whether clusters segregate by cell cycle phase
+DimPlot(organoids.combined.sct,
+        label = TRUE,
+        split.by = "Phase")  + NoLegend()
+
+# Determine metrics to plot present in seurat_integrated@meta.data
+metrics <-  c("S.Score", "G2M.Score", "mitoRatio")
+
+FeaturePlot(organoids.combined.sct,
+            reduction = "umap",
+            features = metrics,
+            pt.size = 0.4,
+            sort.cell = TRUE,
+            min.cutoff = 'q10',
+            label = TRUE)
+
+```
+
+
+
+## Identifying gene markers for each cluster
+We can try to compare just some clusters to see more differences between groups
+To visualize changes in gene expression is with the split.by option to the FeaturePlot() or VlnPlot() function.
+
+```{r}
+
+Genes1 <- c ("SLC1A3", "GJA1", "ITGA6", "AGT", "GFAP", "IGFBP3")
+
+
+##Violin
+plots <- VlnPlot(organoids.combined.sct, features = Genes1, split.by = "Treatment",    pt.size = 0, combine = FALSE)
+wrap_plots(plots = plots, ncol = 1)
+
+
+plots <- VlnPlot(organoids.combined.sct, features = Genes1, split.by = "Treatment",    pt.size = 0, combine = FALSE, cols = c( "CTRL"= "#b82e2e", "C3"="#7b92a8"))
+wrap_plots(plots = plots, ncol = 1)
+
+
+##UMAP
+FeaturePlot(organoids.combined.sct,
+            reduction = "umap",
+            features = Genes1, #change
+            sort.cell = TRUE,
+            min.cutoff = 'q10', max.cutoff = 5,
+            label = T, pt.size = 0.5)
+
+
+
+# Dot plots - the size of the dot corresponds to the percentage of cells expressing the feature
+# in each cluster. The color represents the average expression level
+DotPlot(organoids.combined.sct, features = Genes1) + RotatedAxis()
+
+#Try other markers
+
+
+```
+
+
+##Now that we have our clusters defined and the markers for each of our clusters, we have a few different options:
+
+#Experimentally validate intriguing markers for our identified cell types.
+#Perform differential expression analysis between conditions ctrl and stim
+#Trajectory analysis, or lineage tracing, could be performed if trying to determine the progression between cell types or cell states. For example, we could explore any of the following using this type of analysis:
+Differentiation processes
+Expression changes over time
+Cell state changes in expression
+
+
+```{r}
+
+#DE analysis with FIndMarkers and MAST
+#library ("MAST")
+
+annotations <- read.csv("/annotation.txt")
+
+organoids.combined.sct <- SCTransform(organoids.combined.sct, vst.flavor = "v2")
+
+Markers <- FindMarkers(organoids.combined.sct, ident.1 = "CDDO_C3", ident.2 = "CTRL", group.by = "Treatment", subset.ident = "0",
+                       logfc.threshold = log(0.5), test.use = "MAST")  %>%  rownames_to_column(var = "gene") %>%
+  left_join(y = unique(annotations[, c("gene_name", "description")]), by = c("gene" = "gene_name"))
+
+#OR save
+write.csv(Markers, file = "/DEgenes_C0_CTRLvsC3.csv")
+
+#Try other clusters
+
+```
+
+```{r}
+
+# For performing differential expression after integration, we switch back to the original data
+
+
+##conserved markers to any cluster
+get_conserved <- function(cluster){
+  FindConservedMarkers(organoids.combined.sct,
+                       ident.1 = cluster,
+                       grouping.var = "Treatment",
+                       only.pos = TRUE) %>%
+    rownames_to_column(var = "gene") %>%
+    left_join(y = unique(annotations[, c("gene_name", "description")]),
+               by = c("gene" = "gene_name")) %>%
+    cbind(cluster_id = cluster, .)
+}
+
+# Iterate function across desired clusters. CHANGE THE DESIRED CLUSTERS, THIS IS NOT GOING TO WORK WITH LOW NUMBER OF CELLS IN CLUSTERS
+conserved_markers <- map_dfr(0:11, get_conserved)
+
+# Extract top 100 markers per cluster
+top100 <- conserved_markers %>%
+  mutate(avg_fc = (CTRL_avg_log2FC + C3_avg_log2FC) /2) %>%
+  group_by(cluster_id) %>%
+  top_n(n = 100,
+        wt = avg_fc)
+
+#OR save
+write.csv(top100, file = "/Clusters_top100.csv")
+
+```
+
+
+
+
+```{r}
+new.cluster.ids <- c("Astrocytes", "Astrocytes", "Astrocytes", "Astrocytes", "Imm.Neurons", "Neurons" , "Neurons" , "Neurons", "OPC", "Microglia", "Microglia", "Astrocytes")
+names(new.cluster.ids) <- levels(organoids.combined.sct)
+Recluster.data <- RenameIdents(organoids.combined.sct, new.cluster.ids)
+
+
+DimPlot(Recluster.data, reduction = "umap", label = TRUE, pt.size = 0.5) + NoLegend()
+
+plots <- VlnPlot(Recluster.data, features = Genes6, split.by = "Treatment",    pt.size = 0, combine = FALSE, cols = c( "CTRL"= "#b82e2e", "C3"="#7b92a8"))
+wrap_plots(plots = plots, ncol = 1)
+
+Genes5 <- c("AIF1", "SPI1", "PTPRC","IGFBP3", "CSPG4","STMN2", "DCX",   "SYN1", "NEUROD4", "NEUROG2","SLC1A3", "ITGA6")
+DotPlot(Recluster.data, features = Genes5) + RotatedAxis()
+
+
+Genes6 <- c("TGFB1", "CDKN1A", "IL1B", "CDKN2A")
+plots <- VlnPlot(Recluster.data, features = Genes6, split.by = "Treatment",    pt.size = 0, combine = FALSE, cols = c( "CTRL"= "#b82e2e", "C3"="#7b92a8"))
+plots
+
+
+
+```
+
+```{r}
+Markers <- FindMarkers(Recluster.data, ident.1 = "CDDO_C3", ident.2 = "CTRL", group.by = "Treatment", subset.ident = "Astrocytes",  logfc.threshold = log(0.5), test.use = "MAST")  %>%  rownames_to_column(var = "gene") %>%
+  left_join(y = unique(annotations[, c("gene_name", "description")]), by = c("gene" = "gene_name"))
+
+#OR save
+write.csv(Markers, file = "/DEgenes_AstrocytesvsC3.csv")
+
+## Try other clusters
+```
+
+
+##UCell signature score
+From this link: https://github.com/carmonalab/UCell
+
+```{r}
+
+new.cluster.ids <- c("Astrocytes 1", "Astrocytes 2", "Astrocytes 3", "Astrocytes 4", "Imm.Neurons 1", "Neurons 1" , "Imm.Neurons 2" , "Neurons 2", "OPC", "Microglia 1", "Microglia 2", "Astrocytes")
+names(new.cluster.ids) <- levels(organoids.combined.sct)
+Recluster.data <- RenameIdents(organoids.combined.sct, new.cluster.ids)
+
+
+DimPlot(Recluster.data, reduction = "umap", label = TRUE, pt.size = 0.5) + NoLegend()
+
+#---
+```
+
+
+```{r}
+library(UCell)
+
+signatures <- list(mtUPR = c("HSPD1", "HSPA9", "DDIT3", "ATF4"))
+
+Recluster.data <- AddModuleScore_UCell(Recluster.data, features = signatures)
+signature.names <- paste0(names(signatures), "_UCell")
+
+a1 <- VlnPlot(Recluster.data, features = signature.names, split.by = "Treatment", cols = c( "CTRL"= "#b82e2e", "C3"="#7b92a8"))
+
+a2 <- FeaturePlot(Recluster.data, reduction = "umap", features = signature.names, ncol = 3, order = T) +
+            scale_colour_gradientn(colours = rev(brewer.pal(n = 11, name = "RdBu")))
+
+
+mtUPR <- list(mtUPR = c("HSPD1", "HSPA9", "DDIT3", "ATF4"))
+
+# Plot scores
+FeaturePlot(Recluster.data,
+            features = "mtUPR_Seurat1", label = F, repel = TRUE) +
+            scale_colour_gradientn(colours = rev(brewer.pal(n = 11, name = "RdBu")))
+
+```
+
+
+## Cellchat pipeline
+https://htmlpreview.github.io/?https://github.com/sqjin/CellChat/blob/master/tutorial/Interface_with_other_single-cell_analysis_toolkits.html
+
+
+```{r}
+
+library(CellChat)
+library(patchwork)
+options(stringsAsFactors = FALSE)
+
+split_seurat <- SplitObject(Recluster.data, split.by = "orig.ident")
+
+# Extract data from Seurat V3 object
+data.input <- GetAssayData(split_seurat$CTRL, assay = "RNA", slot = "data") # normalized data matrix
+labels <- Idents(split_seurat$CTRL)
+meta <- data.frame(group = labels, row.names = names(labels)) # create a dataframe of the cell labels
+
+```
+
+```{r}
+## Create a CellChat object
+#https://htmlpreview.github.io/?https://github.com/sqjin/CellChat/blob/master/tutorial/CellChat-vignette.html
+
+cellchat <- createCellChat(object = data.input, meta = meta, group.by = "group")
+cellchat <- addMeta(cellchat, meta = meta, meta.name = "labels")
+cellchat <- setIdent(cellchat, ident.use = "labels") # set "labels" as default cell identity
+levels(cellchat@idents) # show factor levels of the cell labels
+groupSize <- as.numeric(table(cellchat@idents)) # number of cells in each cell group
+
+
+
+```
+
+```{r}
+##Set the ligand-receptor interaction database
+CellChatDB <- CellChatDB.human
+showDatabaseCategory(CellChatDB)
+```
+```{r}
+# use a subset of CellChatDB for cell-cell communication analysis
+CellChatDB.use <- subsetDB(CellChatDB, search = "Secreted Signaling", key = "annotation") # use Secreted Signaling
+# use all CellChatDB for cell-cell communication analysis
+# CellChatDB.use <- CellChatDB # simply use the default CellChatDB
+
+# set the used database in the object
+cellchat@DB <- CellChatDB.use
+```
+
+
+```{r}
+# subset the expression data of signaling genes for saving computation cost
+cellchat <- subsetData(cellchat)# This step is necessary even if using the whole database
+future::plan("multisession", workers = 4) # do parallel
+cellchat <- identifyOverExpressedGenes(cellchat)
+cellchat <- identifyOverExpressedInteractions(cellchat)
+
+ptm <- Sys.time()
+execution.time = Sys.time() - ptm
+print(as.numeric(execution.time, units = "secs"))
+
+```
+## Part II: Inference of cell-cell communication network
+
+In computeCommunProb, we provide an option for using other methods, such as 5% and 10% truncated mean, to calculating the average gene expression. Of note, ‘trimean’ approximates 25% truncated mean, implying that the average gene expression is zero if the percent of expressed cells in one group is less than 25%. To use 10% truncated mean, USER can set type = "truncatedMean" and trim = 0.1. The function computeAveExpr can help to check the average expression of signaling genes of interest, e.g, computeAveExpr(cellchat, features = c("CXCL12","CXCR4"), type =  "truncatedMean", trim = 0.1).
+
+When analyzing unsorted single-cell transcriptomes, under the assumption that abundant cell populations tend to send collectively stronger signals than the rare cell populations, CellChat can also consider the effect of cell proportion in each cell group in the probability calculation. USER can set population.size = TRUE.
+
+```{r}
+##Compute the communication probability and infer cellular communication network
+cellchat <- computeCommunProb(cellchat, type = "triMean")
+
+cellchat <- filterCommunication(cellchat, min.cells = 10)
+```
+Extract the inferred cellular communication network as a data frame
+We provide a function subsetCommunication to easily access the inferred cell-cell communications of interest. For example,
+
+df.net <- subsetCommunication(cellchat) returns a data frame consisting of all the inferred cell-cell communications at the level of ligands/receptors. Set slot.name = "netP" to access the the inferred communications at the level of signaling pathways
+
+df.net <- subsetCommunication(cellchat, sources.use = c(1,2), targets.use = c(4,5)) gives the inferred cell-cell communications sending from cell groups 1 and 2 to cell groups 4 and 5.
+
+df.net <- subsetCommunication(cellchat, signaling = c("WNT", "TGFb")) gives the inferred cell-cell communications mediated by signaling WNT and TGFb.
+
+```{r}
+#Infer the cell-cell communication at a signaling pathway level
+cellchat <- computeCommunProbPathway(cellchat)
+
+#Calculate the aggregated cell-cell communication network
+cellchat <- aggregateNet(cellchat)
+execution.time = Sys.time() - ptm
+print(as.numeric(execution.time, units = "secs"))
+
+
+ptm = Sys.time()
+groupSize <- as.numeric(table(cellchat@idents))
+par(mfrow = c(1,2), xpd=TRUE)
+netVisual_circle(cellchat@net$count, vertex.weight = groupSize, weight.scale = T, label.edge= F, title.name = "Number of interactions")
+netVisual_circle(cellchat@net$weight, vertex.weight = groupSize, weight.scale = T, label.edge= F, title.name = "Interaction weights/strength")
+```
+```{r}
+#Due to the complicated cell-cell communication network, we can examine the signaling sent from each cell group. Here we also control the parameter edge.weight.max so that we can compare edge weights between differet networks.
+
+mat <- cellchat@net$weight
+#par(mfrow = c(3,4), xpd=TRUE)
+for (i in 1:nrow(mat)) {
+  mat2 <- matrix(0, nrow = nrow(mat), ncol = ncol(mat), dimnames = dimnames(mat))
+  mat2[i, ] <- mat[i, ]
+  netVisual_circle(mat2, vertex.weight = groupSize, weight.scale = T, edge.weight.max = max(mat), title.name = rownames(mat)[i])
+}
+```
+```{r}
+#Here we take input of one signaling pathway as an example. All the signaling pathways showing significant communications can be accessed by
+cellchat@netP$pathways
+```
+
+```{r fig.height=10,fig.width=10}
+pathways.show <- c("GRN") # choose the specific pathway
+# Chord diagram
+par(mfrow=c(1,1))
+netVisual_aggregate(cellchat, signaling = pathways.show, layout = "chord")
+
+# Hierarchy plot
+# Here we define `vertex.receive` so that the left portion of the hierarchy plot shows signaling to fibroblast and the right portion shows signaling to immune cells
+vertex.receiver = seq(1,4) # a numeric vector.
+netVisual_aggregate(cellchat, signaling = pathways.show,  vertex.receiver = vertex.receiver)
+# Circle plot
+par(mfrow=c(1,1))
+netVisual_aggregate(cellchat, signaling = pathways.show, layout = "circle")
+```
+```{r}
+# Heatmap
+par(mfrow=c(1,1))
+netVisual_heatmap(cellchat, signaling = pathways.show, color.heatmap = "Reds")
+#> Do heatmap based on a single object
+#>
+```
+
+
+```{r}
+#Compute the contribution of each ligand-receptor pair to the overall signaling pathway and visualize cell-cell communication mediated by a single ligand-receptor pair
+netAnalysis_contribution(cellchat, signaling = pathways.show)
+
+pairLR.CXCL <- extractEnrichedLR(cellchat, signaling = pathways.show, geneLR.return = FALSE)
+LR.show <- pairLR.CXCL[1,] # show one ligand-receptor pair
+# Hierarchy plot
+vertex.receiver = seq(1,4) # a numeric vector
+netVisual_individual(cellchat, signaling = pathways.show,  pairLR.use = LR.show, vertex.receiver = vertex.receiver)
+#> []
+# Circle plot
+netVisual_individual(cellchat, signaling = pathways.show, pairLR.use = LR.show, layout = "circle")
+```
+```{r}
+# Chord diagram
+netVisual_individual(cellchat, signaling = pathways.show, pairLR.use = LR.show, layout = "chord")
+```
+
+
+```{r}
+##Visualize cell-cell communication mediated by multiple ligand-receptors or signaling pathways
+# show all the significant interactions (L-R pairs) from some cell groups (defined by 'sources.use') to other cell groups (defined by 'targets.use')
+netVisual_bubble(cellchat, sources.use = c(1), targets.use = c(0 : 20), remove.isolate = FALSE)
+
+netVisual_bubble(cellchat, sources.use = c(2), targets.use = c(0 : 20), remove.isolate = FALSE)
+
+netVisual_bubble(cellchat, sources.use = c(3), targets.use = c(0 : 20), remove.isolate = FALSE)
+
+netVisual_bubble(cellchat, sources.use = c(4), targets.use = c(0 : 20), remove.isolate = FALSE)
+
+netVisual_bubble(cellchat, sources.use = c(5), targets.use = c(0 : 20), remove.isolate = FALSE)
+#> Comparing communications on a single object
+#>
+
+```
+
+```{r}
+# # show all the significant interactions (L-R pairs) from some cell groups (defined by 'sources.use') to other cell groups (defined by 'targets.use')
+netVisual_chord_gene(cellchat, sources.use = 5, targets.use = c(1:4), lab.cex = 0.5,legend.pos.y = 2)
+
+# show all the interactions received by Inflam.DC
+netVisual_chord_gene(cellchat, sources.use = 5, targets.use = c(1:4), legend.pos.x = 15)
+
+# show all the significant interactions (L-R pairs) associated with certain signaling pathways
+netVisual_chord_gene(cellchat, sources.use = 5, targets.use = c(1:4), signaling = c("GRN"),legend.pos.x = 8)
+
+# show all the significant signaling pathways from some cell groups (defined by 'sources.use') to other cell groups (defined by 'targets.use')
+netVisual_chord_gene(cellchat, sources.use = 5, targets.use = c(1:4), slot.name = "netP", legend.pos.x = 2)
+```
+
+
+```{r}
+plotGeneExpression(cellchat, signaling = "GRN")
+```
+
+Part IV: Systems analysis of cell-cell communication network
+Identify signaling roles (e.g., dominant senders, receivers) of cell groups as well as the major contributing signaling
+
+```{r}
+ptm = Sys.time()
+# Compute the network centrality scores
+cellchat <- netAnalysis_computeCentrality(cellchat, slot.name = "netP") # the slot 'netP' means the inferred intercellular communication network of signaling pathways
+# Visualize the computed centrality scores using heatmap, allowing ready identification of major signaling roles of cell groups
+netAnalysis_signalingRole_network(cellchat, signaling = pathways.show, width = 8, height = 2.5, font.size = 10)
+```
+```{r}
+# Signaling role analysis on the aggregated cell-cell communication network from all signaling pathways
+gg1 <- netAnalysis_signalingRole_scatter(cellchat)
+#> Signaling role analysis on the aggregated cell-cell communication network from all signaling pathways
+# Signaling role analysis on the cell-cell communication networks of interest
+gg2 <- netAnalysis_signalingRole_scatter(cellchat, signaling = c("GRN", "SPP1"))
+#> Signaling role analysis on the cell-cell communication network from user's input
+gg1
+gg2```
+
+
+```{r}
+# Signaling role analysis on the aggregated cell-cell communication network from all signaling pathways
+ht1 <- netAnalysis_signalingRole_heatmap(cellchat, pattern = "outgoing")
+ht2 <- netAnalysis_signalingRole_heatmap(cellchat, pattern = "incoming")
+ht1
+ht2
+
+```
+```{r}
+## Identify global communication patterns to explore how multiple cell types and signaling pathways coordinate together
+library(NMF)
+library(ggalluvial)
+
+selectK(cellchat, pattern = "outgoing")
+```
+```{r}
+#Both Cophenetic and Silhouette values begin to drop suddenly when the number of outgoing patterns is 5.
+
+nPatterns = 5
+cellchat <- identifyCommunicationPatterns(cellchat, pattern = "outgoing", k = nPatterns)
+
+# river plot
+netAnalysis_river(cellchat, pattern = "outgoing")
+#> Please make sure you have load `library(ggalluvial)` when running this function
+
+# dot plot
+netAnalysis_dot(cellchat, pattern = "outgoing")
+```
+```{r}
+selectK(cellchat, pattern = "incoming")
+```
+```{r}
+#Both Cophenetic and Silhouette values begin to drop suddenly when the number of incoming patterns is 5.
+
+nPatterns = 5
+cellchat <- identifyCommunicationPatterns(cellchat, pattern = "incoming", k = nPatterns)
+
+# river plot
+netAnalysis_river(cellchat, pattern = "incoming")
+#> Please make sure you have load `library(ggalluvial)` when running this function
+
+# dot plot
+netAnalysis_dot(cellchat, pattern = "incoming")
+```
+
+```{r}
+saveRDS(cellchat, file = "/cellchat_triculture_CTRL.rds")
+```
+
+##Comparison analysis of multiple datasets using CellChat
+
+```{r}
+
+cellchat.CTRL <- readRDS("/cellchat_triculture_CTRL.rds")
+cellchat.C3 <- readRDS("/cellchat_triculture_C3.rds")
+object.list <- list(CTRL = cellchat.CTRL, C3 = cellchat.C3)
+cellchat <- mergeCellChat(object.list, add.names = names(object.list))
+#> Merge the following slots: 'data.signaling','images','net', 'netP','meta', 'idents', 'var.features' , 'DB', and 'LR'.
+cellchat
+
+```
+```{r}
+#Compare the total number of interactions and interaction strength
+ptm = Sys.time()
+gg1 <- compareInteractions(cellchat, show.legend = F, group = c(1,2))
+gg2 <- compareInteractions(cellchat, show.legend = F, group = c(1,2), measure = "weight")
+gg1 + gg2
+
+```
+```{r}
+#Differential number of interactions or interaction strength among different cell populations
+#red(or blue) colored edges represent increased(or decreased) signaling in the second dataset compared to the first one.
+
+par(mfrow = c(1,2), xpd=TRUE)
+netVisual_diffInteraction(cellchat, weight.scale = T)
+netVisual_diffInteraction(cellchat, weight.scale = T, measure = "weight")
+
+gg1 <- netVisual_heatmap(cellchat)
+#> Do heatmap based on a merged object
+gg2 <- netVisual_heatmap(cellchat, measure = "weight")
+#> Do heatmap based on a merged object
+gg1 + gg2
+```
+
+```{r}
+#To better control the node size and edge weights of the inferred networks across different datasets, we compute the maximum number of cells per cell group and the maximum number of interactions (or interaction weights) across all datasets.
+
+weight.max <- getMaxWeight(object.list, attribute = c("idents","count"))
+par(mfrow = c(1,2), xpd=TRUE)
+for (i in 1:length(object.list)) {
+  netVisual_circle(object.list[[i]]@net$count, weight.scale = T, label.edge= F, edge.weight.max = weight.max, edge.width.max = 12, title.name = paste0("Number of interactions - ", names(object.list)[i]))
+}
+
+```
+
+```{r}
+##Differential number of interactions or interaction strength among different cell types
+group.cellType <- c(rep("Neurons", 5), rep("Astrocytes", 5), rep("Microglia", 5))
+group.cellType <- factor(group.cellType, levels = c("Neurons", "Astrocytes", "Microglia"))
+object.list <- lapply(object.list, function(x) {mergeInteractions(x, group.cellType)})
+cellchat <- mergeCellChat(object.list, add.names = names(object.list))
+#> Merge the following slots: 'data.signaling','images','net', 'netP','meta', 'idents', 'var.features' , 'DB', and 'LR'.
+
+#We then can show the number of interactions or interaction strength between any two cell types in each dataset.
+
+weight.max <- getMaxWeight(object.list, slot.name = c("idents", "net", "net"), attribute = c("idents","count", "count.merged"))
+par(mfrow = c(1,2), xpd=TRUE)
+for (i in 1:length(object.list)) {
+  netVisual_circle(object.list[[i]]@net$count.merged, weight.scale = T, label.edge= T, edge.weight.max = weight.max, edge.width.max = 12, title.name = paste0("Number of interactions - ", names(object.list)[i]))
+}
+```
+```{r}
+##Compare the major sources and targets in 2D space
+
+num.link <- sapply(object.list, function(x) {rowSums(x@net$count) + colSums(x@net$count)-diag(x@net$count)})
+weight.MinMax <- c(min(num.link), max(num.link)) # control the dot size in the different datasets
+gg <- list()
+for (i in 1:length(object.list)) {
+  gg[[i]] <- netAnalysis_signalingRole_scatter(object.list[[i]], title = names(object.list)[i], weight.MinMax = weight.MinMax)
+}
+#> Signaling role analysis on the aggregated cell-cell communication network from all signaling pathways
+#> Signaling role analysis on the aggregated cell-cell communication network from all signaling pathways
+patchwork::wrap_plots(plots = gg)
+```
+```{r}
+#> Visualizing differential outgoing and incoming signaling changes from NL to LS
+gg1 <- netAnalysis_signalingChanges_scatter(cellchat, idents.use = "Microglia")
+
+gg2 <- netAnalysis_signalingChanges_scatter(cellchat, idents.use = "Neurons")
+
+gg3 <- netAnalysis_signalingChanges_scatter(cellchat, idents.use = "Imm.Neurons")
+
+gg4 <- netAnalysis_signalingChanges_scatter(cellchat, idents.use = "Astrocytes")
+
+gg5 <- netAnalysis_signalingChanges_scatter(cellchat, idents.use = "OPC")
+
+gg1
+gg2
+gg3
+gg4
+gg5
+```
+```{r}
+ptm = Sys.time()
+cellchat <- computeNetSimilarityPairwise(cellchat, type = "functional")
+
+#> Compute signaling network similarity for datasets 1 2
+cellchat <- netEmbedding(cellchat, type = "functional")
+#> Manifold learning of the signaling networks for datasets 1 2
+cellchat <- netClustering(cellchat, type = "functional")
+#> Classification learning of the signaling networks for datasets 1 2
+# Visualization in 2D-space
+netVisual_embeddingPairwise(cellchat, type = "functional", label.size = 3.5)
+#> 2D visualization of signaling networks from datasets 1 2
+
+```
+
+
+```{r}
+#Compute and visualize the pathway distance in the learned joint manifold
+rankSimilarity(cellchat, type = "functional")
+#> Compute the distance of signaling networks between datasets 1 2
+ ##Identify and visualize the conserved and context-specific signaling pathways
+
+gg1 <- rankNet(cellchat, mode = "comparison", stacked = T, do.stat = TRUE)
+gg2 <- rankNet(cellchat, mode = "comparison", stacked = F, do.stat = TRUE)
+gg1
+gg2
+
+```
+```{r}
+library(ComplexHeatmap)
+
+i = 1
+# combining all the identified signaling pathways from different datasets
+pathway.union <- union(object.list[[i]]@netP$pathways, object.list[[i+1]]@netP$pathways)
+ht1 = netAnalysis_signalingRole_heatmap(object.list[[i]], pattern = "outgoing", signaling = pathway.union, title = names(object.list)[i], width = 5, height = 6)
+ht2 = netAnalysis_signalingRole_heatmap(object.list[[i+1]], pattern = "outgoing", signaling = pathway.union, title = names(object.list)[i+1], width = 5, height = 6)
+draw(ht1 + ht2, ht_gap = unit(0.5, "cm"))
+```
+```{r}
+execution.time = Sys.time() - ptm
+print(as.numeric(execution.time, units = "secs"))
+
+ht1 = netAnalysis_signalingRole_heatmap(object.list[[i]], pattern = "incoming", signaling = pathway.union, title = names(object.list)[i], width = 5, height = 6, color.heatmap = "GnBu")
+ht2 = netAnalysis_signalingRole_heatmap(object.list[[i+1]], pattern = "incoming", signaling = pathway.union, title = names(object.list)[i+1], width = 5, height = 6, color.heatmap = "GnBu")
+draw(ht1 + ht2, ht_gap = unit(0.5, "cm"))
+
+ht1 = netAnalysis_signalingRole_heatmap(object.list[[i]], pattern = "all", signaling = pathway.union, title = names(object.list)[i], width = 5, height = 6, color.heatmap = "OrRd")
+ht2 = netAnalysis_signalingRole_heatmap(object.list[[i+1]], pattern = "all", signaling = pathway.union, title = names(object.list)[i+1], width = 5, height = 6, color.heatmap = "OrRd")
+draw(ht1 + ht2, ht_gap = unit(0.5, "cm"))```
+
+```{r}
+ptm = Sys.time()
+
+netVisual_bubble(cellchat, sources.use = 1, targets.use = c(0:20),  comparison = c(1, 2), angle.x = 45)
+
+netVisual_bubble(cellchat, sources.use = 2, targets.use = c(0:20),  comparison = c(1, 2), angle.x = 45)
+
+netVisual_bubble(cellchat, sources.use = 3, targets.use = c(0:20),  comparison = c(1, 2), angle.x = 45)
+
+netVisual_bubble(cellchat, sources.use = 4, targets.use = c(0:20),  comparison = c(1, 2), angle.x = 45)
+
+netVisual_bubble(cellchat, sources.use = 5, targets.use = c(0:20),  comparison = c(1, 2), angle.x = 45)
+```
+```{r}
+#> Comparing communications on a merged object
+
+netVisual_bubble(cellchat, sources.use = 1, targets.use = c(0:20),  comparison = c(1, 2), max.dataset = 2, title.name = "Increased signaling in LS", angle.x = 45, remove.isolate = T)
+
+#> Comparing communications on a merged object
+ netVisual_bubble(cellchat, sources.use = 1, targets.use = c(0:20),  comparison = c(1, 2), max.dataset = 1, title.name = "Decreased signaling in LS", angle.x = 45, remove.isolate = T)
+
+ #> Comparing communications on a merged object
+
+netVisual_bubble(cellchat, sources.use = 2, targets.use = c(0:20),  comparison = c(1, 2), max.dataset = 2, title.name = "Increased signaling in LS", angle.x = 45, remove.isolate = T)
+
+#> Comparing communications on a merged object
+ netVisual_bubble(cellchat, sources.use = 2, targets.use = c(0:20),  comparison = c(1, 2), max.dataset = 1, title.name = "Decreased signaling in LS", angle.x = 45, remove.isolate = T)
+
+ #> Comparing communications on a merged object
+
+netVisual_bubble(cellchat, sources.use = 3, targets.use = c(0:20),  comparison = c(1, 2), max.dataset = 2, title.name = "Increased signaling in LS", angle.x = 45, remove.isolate = T)
+
+#> Comparing communications on a merged object
+ netVisual_bubble(cellchat, sources.use = 3, targets.use = c(0:20),  comparison = c(1, 2), max.dataset = 1, title.name = "Decreased signaling in LS", angle.x = 45, remove.isolate = T)
+
+ #> Comparing communications on a merged object
+
+netVisual_bubble(cellchat, sources.use = 4, targets.use = c(0:20),  comparison = c(1, 2), max.dataset = 2, title.name = "Increased signaling in LS", angle.x = 45, remove.isolate = T)
+
+#> Comparing communications on a merged object
+ netVisual_bubble(cellchat, sources.use = 4, targets.use = c(0:20),  comparison = c(1, 2), max.dataset = 1, title.name = "Decreased signaling in LS", angle.x = 45, remove.isolate = T)
+
+ #> Comparing communications on a merged object
+
+netVisual_bubble(cellchat, sources.use = 5, targets.use = c(0:20),  comparison = c(1, 2), max.dataset = 2, title.name = "Increased signaling in LS", angle.x = 45, remove.isolate = T)
+
+#> Comparing communications on a merged object
+ netVisual_bubble(cellchat, sources.use = 5, targets.use = c(0:20),  comparison = c(1, 2), max.dataset = 1, title.name = "Decreased signaling in LS", angle.x = 45, remove.isolate = T)
+
+
+```
+
+
+```{r}
+# define a positive dataset, i.e., the dataset with positive fold change against the other dataset
+pos.dataset = "C3"
+# define a char name used for storing the results of differential expression analysis
+features.name = pos.dataset
+# perform differential expression analysis
+cellchat <- identifyOverExpressedGenes(cellchat, group.dataset = "datasets", pos.dataset = pos.dataset, features.name = features.name, only.pos = FALSE, thresh.pc = 0.1, thresh.fc = 0.1, thresh.p = 1)
+#> Use the joint cell labels from the merged CellChat object
+# map the results of differential expression analysis onto the inferred cell-cell communications to easily manage/subset the ligand-receptor pairs of interest
+net <- netMappingDEG(cellchat, features.name = features.name)
+# extract the ligand-receptor pairs with upregulated ligands in LS
+net.up <- subsetCommunication(cellchat, net = net, datasets = "CTRL",ligand.logFC = 0.2, receptor.logFC = NULL)
+# extract the ligand-receptor pairs with upregulated ligands and upregulated recetptors in NL, i.e.,downregulated in LS
+net.down <- subsetCommunication(cellchat, net = net, datasets = "C3",ligand.logFC = -0.1, receptor.logFC = -0.1)
+```
+```{r}
+
+
+gene.up <- extractGeneSubsetFromPair(net.up, cellchat)
+gene.down <- extractGeneSubsetFromPair(net.down, cellchat)
+
+pairLR.use.up = net.up[, "interaction_name", drop = F]
+gg1 <- netVisual_bubble(cellchat, pairLR.use = pairLR.use.up, sources.use = 5, targets.use = c(1:50), comparison = c(1, 2),  angle.x = 90, remove.isolate = T,title.name = paste0("Up-regulated signaling in ", names(object.list)))
+
+#> Comparing communications on a merged object
+pairLR.use.down = net.down[, "interaction_name", drop = F]
+gg2 <- netVisual_bubble(cellchat, pairLR.use = pairLR.use.down, sources.use = 5, targets.use = c(1:50), comparison = c(1, 2),  angle.x = 90, remove.isolate = T,title.name = paste0("Down-regulated signaling in ", names(object.list)))
+#> Comparing communications on a merged object
+gg1
+gg2
+```
+
+```{r}
+# Chord diagram
+par(mfrow = c(1,2), xpd=TRUE)
+netVisual_chord_gene(object.list[], sources.use = 5, targets.use = c(5:11), slot.name = 'net', net = net.up, lab.cex = 0.8, small.gap = 3.5, title.name = paste0("Up-regulated signaling in ", names(object.list)))
+netVisual_chord_gene(object.list[], sources.use = 5, targets.use = c(5:11), slot.name = 'net', net = net.down, lab.cex = 0.8, small.gap = 3.5, title.name = paste0("Down-regulated signaling in ", names(object.list)))
+#> You may try the function `netVisual_chord_cell` for visualizing individual signaling pathway
+```
+
+
+```{r}
+# visualize the enriched ligands in the first condition
+computeEnrichmentScore(net.down, species = 'human')
+
+# visualize the enriched ligands in the second condition
+computeEnrichmentScore(net.up, species = 'human')
+```
+```
